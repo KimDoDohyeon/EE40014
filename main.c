@@ -1,4 +1,4 @@
-/* embeded system EE40014 lab 3 team08 */
+/* embeded system EE40014 lab 4 team08 */
 
 #include <stdio.h>
 #include <stdbool.h>
@@ -14,12 +14,16 @@
 
 #include "apds.h"
 #include "ssd.h"
+#include "compass.h"
 #include "led.h"
 
 /* log header */
 #include "nrf_log.h"
 #include "nrf_log_ctrl.h"
 #include "nrf_log_default_backends.h"
+
+/* ble module */
+#include "ble_module.h"
 
 /* Pin number from lab1 guide */
 #define PIN_VDD_ENV         22
@@ -28,7 +32,7 @@
 #define LED_TIMEOUT_MS          500U
 #define GESTURE_TIMEOUT_MS      3000U
 
-#define DISPLAY_TIMEOUT_TICKS   5U
+#define DISPLAY_TIMEOUT_MS      5000U
 
 typedef enum {
   PROXIMITY,
@@ -36,10 +40,9 @@ typedef enum {
 } State;
 
 /* TIMER instance */
-// timer that counts for 1s
-static const nrf_drv_timer_t timer0 = NRF_DRV_TIMER_INSTANCE(0);
 // timer1 for led timeout and APDS sensor timeout
 static const nrf_drv_timer_t timer1 = NRF_DRV_TIMER_INSTANCE(1);
+static const nrf_drv_timer_t timer2 = NRF_DRV_TIMER_INSTANCE(2);
 
 /* Global variable for 1s Timer interrupt */
 volatile uint32_t total_sec = 0;
@@ -49,7 +52,7 @@ volatile uint32_t led_started_ticks = 0;
 volatile bool is_led_on = false;
 
 // display off when this timer >= 5
-volatile uint32_t display_global_timer = 0;
+volatile uint32_t display_activity_ticks = 0;
 volatile bool is_display_on = false;
 
 volatile uint32_t gesture_activity_ticks = 0;
@@ -89,52 +92,51 @@ static void gpio_init(void)
 }
 
 
-void timer_interrupt_handler(nrf_timer_event_t event_type, void* p_context)
-{
-  (void)p_context;
-
-  if (event_type != NRF_TIMER_EVENT_COMPARE0) 
-    return;
-
-  total_sec++;
-  
-  if (is_display_on && display_global_timer < DISPLAY_TIMEOUT_TICKS) 
-    display_global_timer++;
-
-  timer_update_flag = true;
-
-}
-
-/* TIMER0 initialization */
-static void timer0_init (void)
-{
-  uint32_t time_ms = 1000; //Time(in miliseconds) between consecutive compare events.
-  uint32_t time_ticks;
-
-  nrf_drv_timer_config_t config = NRF_DRV_TIMER_DEFAULT_CONFIG;
-
-  // Set TIMER1 1 MHz, 32-bit
-  config.frequency = NRF_TIMER_FREQ_1MHz;
-  config.mode      = NRF_TIMER_MODE_TIMER;
-  config.bit_width = NRF_TIMER_BIT_WIDTH_32;
-  
-  APP_ERROR_CHECK(
-      nrf_drv_timer_init(&timer0, &config, timer_interrupt_handler)
-  );
-  time_ticks = nrf_drv_timer_ms_to_ticks(&timer0, time_ms);
-
-  nrf_drv_timer_extended_compare(
-         &timer0, NRF_TIMER_CC_CHANNEL0, time_ticks, NRF_TIMER_SHORT_COMPARE0_CLEAR_MASK, true);
-
-  nrf_drv_timer_enable(&timer0);
-
-}
-
 /* Fake timer handler */
 static void timer1_handler (nrf_timer_event_t event, void *context)
 {
   (void)event;
   (void)context;
+}
+
+static void timer2_handler(nrf_timer_event_t event_type,
+                           void * p_context)
+{
+    (void)p_context;
+
+    if (event_type != NRF_TIMER_EVENT_COMPARE0)
+    {
+        return;
+    }
+
+    total_sec = (total_sec + 1U) % 86400U;
+    timer_update_flag = true;
+}
+
+/*timer 2 handler for time update every seconds */
+static void timer2_init(void)
+{
+    nrf_drv_timer_config_t config = NRF_DRV_TIMER_DEFAULT_CONFIG;
+
+    config.frequency          = NRF_TIMER_FREQ_1MHz;
+    config.mode               = NRF_TIMER_MODE_TIMER;
+    config.bit_width          = NRF_TIMER_BIT_WIDTH_32;
+    config.interrupt_priority = 6;
+
+    APP_ERROR_CHECK(nrf_drv_timer_init(&timer2, &config, timer2_handler));
+
+    uint32_t ticks = nrf_drv_timer_ms_to_ticks(&timer2, 1000U);
+
+    nrf_drv_timer_extended_compare(
+        &timer2,
+        NRF_TIMER_CC_CHANNEL0,
+        ticks,
+        NRF_TIMER_SHORT_COMPARE0_CLEAR_MASK,
+        true);
+
+    nrf_drv_timer_clear(&timer2);
+    nrf_timer_event_clear(timer2.p_reg, NRF_TIMER_EVENT_COMPARE0);
+    nrf_drv_timer_enable(&timer2);
 }
 
 static void timer1_init(void)
@@ -178,7 +180,7 @@ void on_gesture(int gesture)
   };
 
   //write addr commands on ssd
-  ssd_write_commands(commands_addr, sizeof(commands_addr));
+  APP_ERROR_CHECK(ssd_write_commands(commands_addr, sizeof(commands_addr)));
 
   // LED on
   led_control(LED_WHITE, false);
@@ -188,13 +190,13 @@ void on_gesture(int gesture)
 
   switch (gesture) {
     case GESTURE_UP:
+      current_display = COMPASS;
       led_control(LED_RED, true);
-      display_control(INV);
       break;
 
     case GESTURE_DOWN:
       led_control(LED_BLUE, true);
-      display_control(NORMAL);
+      APP_ERROR_CHECK(ssd_toggle_inverse());
       break;
 
     case GESTURE_LEFT:
@@ -215,6 +217,21 @@ void on_gesture(int gesture)
 }
 
 
+// Align the next one-second tick with the time received from CTS.
+
+static void update_time(uint8_t hour, uint8_t min, uint8_t sec)
+{
+    CRITICAL_REGION_ENTER();
+
+    total_sec = 3600U * hour + 60U * min + sec;
+    nrf_drv_timer_clear(&timer2);
+    nrf_timer_event_clear(timer2.p_reg, NRF_TIMER_EVENT_COMPARE0);
+    timer_update_flag = true;
+
+    CRITICAL_REGION_EXIT();
+}
+
+
 /**
  * @brief Function for main application entry.
  */
@@ -229,6 +246,8 @@ int main(void)
   NRF_LOG_INFO("embedded lab program started.");
   NRF_LOG_FLUSH();
   
+  ble_notification_init(update_time);
+
   // LED 출력 준비, LED GPIO를 출력으로 초기화
   led_init();
 
@@ -283,7 +302,6 @@ int main(void)
   is_led_on = false;
   current_state = PROXIMITY;
 
-  display_global_timer = 0;
   timer_update_flag = false;
   
   //set initial time
@@ -294,7 +312,10 @@ int main(void)
 
   // timer initialization
   timer1_init();
-  timer0_init();
+  timer2_init();
+  // timer ticks for display timeout
+  const uint32_t display_timeout_ticks = nrf_drv_timer_ms_to_ticks(&timer1, DISPLAY_TIMEOUT_MS);
+  display_activity_ticks = timer1_now();
 
   const uint32_t led_timeout_ticks = 
     nrf_drv_timer_ms_to_ticks(
@@ -308,9 +329,17 @@ int main(void)
       GESTURE_TIMEOUT_MS
     );
 
+  advertising_start(false);
+
+  bool compass_running = false;
+  uint32_t last_compass_poll = 0;
+  const uint32_t compass_period = nrf_drv_timer_ms_to_ticks(&timer1, 100);
+
   /**********************************************/
 
   while(true) {
+
+    ble_process(); 
     
     switch (current_state) {
       
@@ -351,11 +380,8 @@ int main(void)
         // gesture detected
         if (gesture != GESTURE_NONE) {
           
-          // init global time counter
-          CRITICAL_REGION_ENTER();
-          display_global_timer = 0;
-          CRITICAL_REGION_EXIT();
-
+          // set activity ticks
+          display_activity_ticks = timer1_now();
           gesture_activity_ticks = timer1_now();
 
           // control display, control led
@@ -366,6 +392,11 @@ int main(void)
             uint8_t command = 0xAF;
             APP_ERROR_CHECK(ssd_write_commands(&command, 1));
             is_display_on = true;
+          }
+
+          if (is_display_on && current_display == CLOCK)
+          {
+                timer_update_flag = true;
           }
 
         }
@@ -388,10 +419,28 @@ int main(void)
     }
 
     // OLED 5초 절전: 매 루프
-    if (is_display_on && display_global_timer >= DISPLAY_TIMEOUT_TICKS) {
+    if (is_display_on && (uint32_t)(now - display_activity_ticks) >= display_timeout_ticks) {
       const uint8_t command = 0xAE;
       APP_ERROR_CHECK(ssd_write_commands(&command, 1));
       is_display_on = false;
+    }
+
+    bool compass_visible = is_display_on && current_display == COMPASS;
+
+    if (compass_visible && !compass_running) {
+        APP_ERROR_CHECK(compass_start());
+        compass_running = true;
+        last_compass_poll = now - compass_period;  // 첫 샘플 준비 여부는 즉시 확인
+    }
+
+    if (compass_running && !compass_visible) {
+        APP_ERROR_CHECK(compass_stop());
+        compass_running = false;
+    }
+
+    if (compass_running && (uint32_t)(now - last_compass_poll) >= compass_period) {
+        last_compass_poll = now;
+        APP_ERROR_CHECK(compass_poll());
     }
 
     // 제스처 모드 3000ms 자동 끄기: 매 루프
@@ -426,4 +475,3 @@ int main(void)
   } // while(1)
   
 }
-

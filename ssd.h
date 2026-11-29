@@ -9,7 +9,8 @@ enum display {
     LOGO = 0,
     CLOCK = 1,
     NORMAL = 2,
-    INV = 3
+    INV = 3, 
+    COMPASS = 4
 };
 
 extern int8_t current_display;
@@ -31,6 +32,10 @@ void display_time_partial( uint8_t hour, uint8_t min, uint8_t sec);
 
 //change display(normal, inverted, clock, logo)
 void display_control(enum display mode);
+
+ret_code_t ssd_show_frame(const uint8_t frame[1024]);
+
+ret_code_t ssd_toggle_inverse(void);
 
 
 #endif /* SSD_H */

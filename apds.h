@@ -32,4 +32,8 @@ ret_code_t apds_read_data(
 int handleGesture(void);
 int readGesture(void);
 
+ret_code_t internal_twi_read(uint8_t addr, uint8_t reg, uint8_t *data, uint8_t length);
+ret_code_t internal_twi_read_u8(uint8_t addr, uint8_t reg, uint8_t *value);
+ret_code_t internal_twi_write_u8(uint8_t addr, uint8_t reg, uint8_t value);
+
 #endif

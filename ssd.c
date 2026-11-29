@@ -8,40 +8,49 @@
 #include "nrf_drv_twi.h"
 #include "nrf_twi_mngr.h"
 
-//total timer time
-
+// Read the current time maintained by the main application. 
 extern volatile uint32_t total_sec;
 
-#define EXTERNAL_TWI_INSTANCE_ID 1 // for external I2C, SSD1306
+// Use TWI1 for the external OLED I2C bus. 
+#define EXTERNAL_TWI_INSTANCE_ID 1
+// Reserve space for five queued I2C transactions. 
 #define EXTERNAL_TWI_QUEUE_SIZE  5
 
 /* SSD1306 */
-#define SSD_ADDR                0x3CU
+#define SSD_ADDR              0x3CU
 #define SSD_CONTROL_COMMAND 	0x00U
-#define SSD_CONTROL_DATA        0x40U
-#define SSD_CHUNK       	128
+#define SSD_CONTROL_DATA      0x40U
+#define SSD_CHUNK       	    128     // Limit each display data transfer to 128 payload bytes. 
 #define SSD_DISPLAY_NORMAL   	0xA6
 #define SSD_DISPLAY_INVERT   	0xA7
 
-#define SSD_WIDTH        128
-#define SSD_PAGES        8
-#define TIME_PAGE        3     
-#define TIME_COL_START   8     
-#define DIGIT_WIDTH     14
+#define SSD_WIDTH         128
+#define SSD_PAGES         8
 
+// Start the clock at page 3 and column 8. 
+#define TIME_PAGE         3     
+#define TIME_COL_START    8     
+// Allocate 14 columns to each digit or colon. 
+#define DIGIT_WIDTH       14
+
+// Limit the command payload to 128 bytes. 
 #define SSD_MAX_COMMAND_BYTES 	128
 
-/* current display */
+// Track whether the selected screen contains the logo or clock. 
 int8_t current_display = -1;
 
-/* External I2C bus: SSD1306 */
+static bool display_inverted = false;
+
+// Create the I2C transaction manager for the OLED. 
 NRF_TWI_MNGR_DEF(
   m_twi_external,
   EXTERNAL_TWI_QUEUE_SIZE,
   EXTERNAL_TWI_INSTANCE_ID
 );
 
-//bitmap
+/* bitmap */
+
+// Store the 128*64 logo bitmap in OLED page order. 
 static const uint8_t labLogoW[] = {
   // 'labLogoW', 128x64px
   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x0f, 0xff, 0xff, 
@@ -110,6 +119,7 @@ static const uint8_t labLogoW[] = {
   0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
 };
 
+// Store each 14*16 digit as two rows of 14 page bytes. 
 static const uint8_t digit_bitmap[10][28] = {
   { 
     // 'digit_0', 14x16px
@@ -163,6 +173,7 @@ static const uint8_t digit_bitmap[10][28] = {
   }
 };
 
+// Store the 14*16 colon bitmap in OLED page order. 
 static const uint8_t colon_bitmap[] = {
   // 'colon', 14x16px
 	0x00, 0x00, 0x00, 0x00, 0x00, 0x3e, 0x3e, 0x3e, 0x3e, 0x00, 0x00, 0x00, 0x00, 0x00, 
@@ -170,7 +181,7 @@ static const uint8_t colon_bitmap[] = {
 };
 
 
-/* External I2C bus initialization */
+// Initialize the external I2C transaction manager at 100 kHz. 
 void external_twi_init(void)
 {
     nrf_drv_twi_config_t config = NRF_DRV_TWI_DEFAULT_CONFIG;
@@ -186,7 +197,7 @@ void external_twi_init(void)
     APP_ERROR_CHECK(err_code);
 }
 
-/* command write to SSD1306 */
+// Send OLED commands and wait for the transfer to complete. 
 ret_code_t ssd_write_commands (const uint8_t *commands, uint8_t length)
 {
   if (commands == NULL || length == 0) {
@@ -207,6 +218,7 @@ ret_code_t ssd_write_commands (const uint8_t *commands, uint8_t length)
   return nrf_twi_mngr_perform(&m_twi_external, NULL, &transfer, 1, NULL);
 }
 
+// Send display data in chunks of up to 128 payload bytes. 
 static ret_code_t ssd_write_data(const uint8_t *data, uint16_t length)
 {
   static uint8_t buf[SSD_CHUNK + 1];   
@@ -234,7 +246,7 @@ static ret_code_t ssd_write_data(const uint8_t *data, uint16_t length)
   return NRF_SUCCESS;
 }
 
-/* ssd-1306 initialization */
+// Configure the OLED, load the logo, and turn on the display. 
 bool ssd_init(void)
 {
   const uint8_t commands_config[] = {
@@ -249,7 +261,7 @@ bool ssd_init(void)
         0xA4,           // GDDRAM 내용 표시
         0xA6,           // Normal display
         0xD5, 0x80,     // Set Osc Frequency; Clock 설정
-        0x8D, 0x14     // Enable charge pump regulator
+        0x8D, 0x14      // Enable charge pump regulator
     };
 
     const uint8_t commands_addr[] = {
@@ -275,12 +287,14 @@ bool ssd_init(void)
     if (ssd_write_data(labLogoW, sizeof(labLogoW)) != NRF_SUCCESS)
       return false;
     current_display = LOGO;
+    display_inverted = false;
 
     const uint8_t display_on[] = {0xAF};
 
     return ssd_write_commands(display_on, sizeof(display_on)) == NRF_SUCCESS;
 }
 
+// Render the clock into a full-screen buffer and send it to the OLED. 
 void display_time(uint8_t hour, uint8_t min, uint8_t sec)
 {
   static uint8_t frame[SSD_WIDTH * SSD_PAGES];   // whole frame
@@ -304,7 +318,7 @@ void display_time(uint8_t hour, uint8_t min, uint8_t sec)
   ssd_write_data(frame, sizeof(frame));
 }
 
-//only display page 3,4 for fast time update
+// Update only OLED pages 3 and 4 with the current time. 
 void display_time_partial(uint8_t hour, uint8_t min, uint8_t sec)
 {
   static uint8_t frame[SSD_WIDTH * 2];   // 2 pages
@@ -339,6 +353,18 @@ void display_time_partial(uint8_t hour, uint8_t min, uint8_t sec)
   ssd_write_data(frame, sizeof(frame));
 }
 
+ret_code_t ssd_toggle_inverse(void)
+{
+    uint8_t command = display_inverted ? SSD_DISPLAY_NORMAL : SSD_DISPLAY_INVERT;
+
+    ret_code_t err = ssd_write_commands(&command, 1);
+    if (err == NRF_SUCCESS) {
+        display_inverted = !display_inverted;
+    }
+    return err;
+}
+
+// Display the selected content or change the inversion setting. 
 void display_control(enum display mode)
 {
   static const uint8_t disp_normal = SSD_DISPLAY_NORMAL;
@@ -369,4 +395,18 @@ void display_control(enum display mode)
       break;
   }
   
+}
+
+ret_code_t ssd_show_frame(const uint8_t frame[1024])
+{
+    const uint8_t window[] = {
+        0x20, 0x00,        // horizontal addressing
+        0x21, 0, 127,      // columns
+        0x22, 0, 7         // pages
+    };
+
+    ret_code_t err = ssd_write_commands(window, sizeof(window));
+    if (err != NRF_SUCCESS) return err;
+
+    return ssd_write_data(frame, 1024);
 }

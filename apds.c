@@ -11,10 +11,13 @@
 #include "nrf_log.h"
 #include "nrf_log_ctrl.h"
 
-/* TWI instance ID. */
-#define INTERNAL_TWI_INSTANCE_ID 0 // for internal I2C, APDS-9960
+#include <stdlib.h>
 
-/* APDS-9960 */
+/* TWI instance ID. */
+// Use TWI0 for the internal APDS I2C bus. 
+#define INTERNAL_TWI_INSTANCE_ID 0
+
+/* APDS-9960 register addresses and commands */
 #define APDS_ADDR           0x39U
 #define APDS_REG_ENABLE     0x80U
 #define APDS_REG_ID         0x92U
@@ -42,10 +45,12 @@
 #define APDS_REG_CONTROL    0x8FU
 #define APDS_CMD_PICLEAR    0xE5U
 
+// Set the upper proximity interrupt threshold. 
 #define APDS_PROX_HIGH_THRESHOLD  80U
+// Limit the number of gesture mode exit checks. 
 #define APDS_MODE_EXIT_RETRIES    50U
 
-/* Internal I2C bus: APDS-9960, TWI instance. */
+// Create the internal I2C driver instance. 
 static const nrf_drv_twi_t m_twi = NRF_DRV_TWI_INSTANCE(INTERNAL_TWI_INSTANCE_ID);
 
 /* Gesture variables */
@@ -58,13 +63,13 @@ int _gestureSensitivity = 30; // You may change the sensitivity for better use o
 int _detectedGesture = GESTURE_NONE;
 
 
-/* twi initialization. */
+// Initialize and enable the internal I2C bus at 100 kHz. 
 void twi_init (void)
 {
   ret_code_t err_code;
 
   const nrf_drv_twi_config_t twi_config = {
-        .scl                = ARDUINO_SCL1_PIN,
+    .scl                = ARDUINO_SCL1_PIN,
    	.sda                = ARDUINO_SDA1_PIN,
    	.frequency          = NRF_DRV_TWI_FREQ_100K,
    	.interrupt_priority = APP_IRQ_PRIORITY_HIGH,
@@ -76,10 +81,7 @@ void twi_init (void)
 
   nrf_drv_twi_enable(&m_twi);
 
-  // To secure correct signal levels on the pins used by the TWI master when the system is in OFF mode, and
-  // when the TWI master is disabled, SDA and SCL pins must be configured in the GPIO peripheral as follows:
-  // SCL As specified in PSEL.SCL: Input H0D1
-  // SDA As specified in PSEL.SDA: Input H0D1
+  // Configure SDA and SCL with pull-ups and open-drain drive settings. 
   nrf_gpio_cfg(ARDUINO_SDA1_PIN,NRF_GPIO_PIN_DIR_INPUT,
   NRF_GPIO_PIN_INPUT_CONNECT,NRF_GPIO_PIN_PULLUP,NRF_GPIO_PIN_H0D1,
   NRF_GPIO_PIN_NOSENSE);
@@ -88,25 +90,48 @@ void twi_init (void)
   NRF_GPIO_PIN_NOSENSE);
 }
 
-/* read data from APDS-9960 */
+ret_code_t internal_twi_read(uint8_t addr, uint8_t reg, uint8_t *data, uint8_t length)
+{
+    ret_code_t err = nrf_drv_twi_tx(&m_twi, addr, &reg, 1, true);
+    if (err != NRF_SUCCESS) {
+        return err;
+    }
+
+    return nrf_drv_twi_rx(&m_twi, addr, data, length);
+}
+
+ret_code_t internal_twi_read_u8(uint8_t addr, uint8_t reg, uint8_t *value)
+{
+    return internal_twi_read(addr, reg, value, 1);
+}
+
+ret_code_t internal_twi_write_u8(uint8_t addr, uint8_t reg, uint8_t value)
+{
+    uint8_t tx[2] = { reg, value };
+    return nrf_drv_twi_tx(&m_twi, addr, tx, sizeof(tx), false);
+}
+
+// Read bytes from the APDS using the specified register address. 
 ret_code_t apds_read_data(uint8_t reg, uint8_t *data, uint8_t length)
 {
   if (data == NULL || length == 0) 
     return NRF_ERROR_INVALID_PARAM;
   
+  // Select the register address. 
   ret_code_t err = nrf_drv_twi_tx(&m_twi, APDS_ADDR, &reg, 1, false);
   nrf_delay_ms(1);
   
   if (err != NRF_SUCCESS) 
     return err;
   
+  // Read the requested number of bytes. 
   err = nrf_drv_twi_rx(&m_twi, APDS_ADDR, data, length);
   nrf_delay_ms(1);
   
   return err;
 }
 
-/* write data to APDS-9960 */
+// Write one byte to the specified APDS register. 
 static ret_code_t apds_write_data(uint8_t reg, uint8_t value)
 {
   uint8_t tx_data[2] = {reg, value};
@@ -117,17 +142,18 @@ static ret_code_t apds_write_data(uint8_t reg, uint8_t value)
   return err;
 }
 
-/* APDS-9960 initialization */
+// Verify the sensor ID and configure the initial pulse settings. 
 bool apds_init(void)
 {
   // check Device ID, APDS-9960 returns 0xAB
-  uint8_t id;  
+  uint8_t id;
   if (apds_read_data(APDS_REG_ID, &id, 1) != NRF_SUCCESS)
     return false;
+  // Verify that the sensor ID is 0xAB. 
   if (id != 0xABU)
     return false;
   
-  // PON=1
+  // PON=1, Power on the sensor while keeping all sensing engines disabled. 
   if (apds_write_data(APDS_REG_ENABLE, 0x01) != NRF_SUCCESS)
     return false;
   
@@ -139,13 +165,14 @@ bool apds_init(void)
   if (apds_write_data(APDS_REG_PPULSE, 0x47) != NRF_SUCCESS)
     return false;
 
-  // Initially gesture mode off, GMODE=GCONF4[0]=0
+  // Disable gesture interrupts and clear GMODE, GMODE=GCONF4[0]=0
   if (apds_write_data(APDS_REG_GCONFIG4, 0x00) != NRF_SUCCESS)
     return false;
 
   return true;
 }
 
+// Clear the proximity interrupt using the PICLEAR command. 
 static bool apds_clear_proximity_interrupt(void)
 {
   uint8_t command = APDS_CMD_PICLEAR;
@@ -159,20 +186,20 @@ static bool apds_clear_proximity_interrupt(void)
     ) == NRF_SUCCESS;
 }
 
+// Stop sensing and clear the hardware and software state before switching modes. 
 static bool apds_prepare_mode_change(void)
 {
-  // PON=1, other are 0
+  // Disable all sensing engines and interrupts while keeping power on. 
   if (apds_write_data(APDS_REG_ENABLE, 0x01) != NRF_SUCCESS)
     return false;
   
-  // gesture interrupt off, gesture mode off
+  // Disable gesture interrupts and request an exit from gesture mode. 
   // GIEN=0, GMODE=0
   if (apds_write_data(APDS_REG_GCONFIG4, 0x00) != NRF_SUCCESS)
     return false;
   
-  // check gesture mode exited
+  // Wait until GMODE is cleared, with a bounded retry count. 
   bool stopped = false;
-  
   for (uint32_t i = 0; i < APDS_MODE_EXIT_RETRIES; ++i) {
     uint8_t gconf4;
     if (apds_read_data(APDS_REG_GCONFIG4, &gconf4, 1) != NRF_SUCCESS)
@@ -186,17 +213,17 @@ static bool apds_prepare_mode_change(void)
   if (!stopped)
     return false;
   
-  // GFIFO_CLR
+  // Return GCONFIG4 to its inactive state. 
   if (apds_write_data(APDS_REG_GCONFIG4, 0x04) != NRF_SUCCESS)
     return false;
   if (apds_write_data(APDS_REG_GCONFIG4, 0x00) != NRF_SUCCESS)
     return false;
 
-  // clear remaining proximity interrupt
+  // Clear any pending proximity interrupt. 
   if (!apds_clear_proximity_interrupt())
     return false;
   
-  // 기존 코드의 제스처 판정 변수 초기화
+  // Reset the gesture tracking state and stored result. 
   _gestureIn = true;
   _gestureDirectionX = 0;
   _gestureDirectionY = 0;
@@ -207,23 +234,25 @@ static bool apds_prepare_mode_change(void)
   return true;
 }
 
+// Enable proximity sensing and interrupts while disabling gesture detection. 
 bool apds_proximity_mode(void)
 {
   if (!apds_prepare_mode_change())
     return false;
   
-  // do not use proximity lower bound
+  // Set the lower threshold to zero to prevent low-side interrupts. 
   if (apds_write_data(APDS_REG_PILT, 0x00) != NRF_SUCCESS)
     return false;
-  // set proximity upper bound threshold
+  // Set the upper proximity interrupt threshold. 
   if (apds_write_data(APDS_REG_PIHT, APDS_PROX_HIGH_THRESHOLD) != NRF_SUCCESS)
     return false;
   
   // set proximity interrupt persistence
-  // interrupt happen when 3 consecutive proximity values out of range
+  // Require three consecutive out-of-range proximity readings. 
   if (apds_write_data(APDS_REG_PERS, 0x30) != NRF_SUCCESS)
     return false;
 
+  // Enable PON, PEN, and PIEN while keeping GEN disabled. 
   // PON=1, PEN=1, PIEN=1, GEN=0 -> 0x25
   if (apds_write_data(APDS_REG_ENABLE, 0x25) != NRF_SUCCESS)
     return false;
@@ -231,16 +260,18 @@ bool apds_proximity_mode(void)
   return true;
 }
 
+// Enable gesture detection while disabling proximity interrupts. 
 bool apds_gesture_mode(void)
 {
   if (!apds_prepare_mode_change())
     return false;
   
+  // Enable PON, PEN, and GEN while keeping PIEN disabled. 
   // PON=1, PEN=1, PIEN=0, GEN=1 -> 0x45
   if (apds_write_data(APDS_REG_ENABLE, 0x45) != NRF_SUCCESS)
     return false;
 
-  // GMODE=1, immediate entry in to the gesture state machine
+  // Set GMODE to enter gesture mode immediately. 
   if (apds_write_data(APDS_REG_GCONFIG4, 0x01) != NRF_SUCCESS)
     return false;
     
@@ -317,11 +348,13 @@ int handleGesture(void) {
         int totalY = _gestureDirInY - _gestureDirectionY;
         NRF_LOG_INFO("OUT %d, %d",totalX,totalY);
 
-        if (totalX < -_gestureSensitivity) { _detectedGesture = GESTURE_LEFT; }
-        if (totalX > _gestureSensitivity) { _detectedGesture = GESTURE_RIGHT; }
-
-        if (totalY < -_gestureSensitivity) { _detectedGesture = GESTURE_DOWN; }
-        if (totalY > _gestureSensitivity) { _detectedGesture = GESTURE_UP; }
+        int abs_x = abs(totalX);
+        int abs_y = abs(totalY);
+        if (abs_x > abs_y && abs_x > _gestureSensitivity) {
+          _detectedGesture = totalX > 0 ? GESTURE_RIGHT : GESTURE_LEFT;
+        } else if (abs_y > abs_x && abs_y > _gestureSensitivity) {
+          _detectedGesture = totalY > 0 ? GESTURE_UP : GESTURE_DOWN;
+        }
 
         NRF_LOG_INFO("X=%d Y=%d sensitivity=%d result=%d",
              totalX, totalY,
